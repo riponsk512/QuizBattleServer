@@ -1,5 +1,5 @@
 {
-  "name": "videoconnectserver",
+  "name": "QuizBattleServer",
   "version": "2.0.0",
   "description": "Ultra-Fast Real-Time Matchmaking & WebRTC Signaling Server",
   "main": "index.js",
