@@ -8,7 +8,7 @@ const { Server } = require("socket.io");
 
 const app = express();
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "10mb" }));
 
 const server = http.createServer(app);
 
@@ -17,29 +17,32 @@ const io = new Server(server, {
     origin: "*",
     methods: ["GET", "POST"],
   },
-  maxHttpBufferSize: 5e6, // Supports URL & Base64 avatars
-  pingInterval: 4000,
-  pingTimeout: 7000,
+  maxHttpBufferSize: 1e7, // 10 MB (supports Base64 avatars & chat image chunks)
+  pingInterval: 5000,
+  pingTimeout: 10000,
   transports: ["websocket", "polling"],
 });
 
 const PORT = process.env.PORT || 5000;
 
 // ============================================================================
-// ⚙️ LIFECYCLE CONSTANTS
+// ⚙️ LIFECYCLE CONSTANTS (MATCHMAKING VS ACTIVE QUIZ BATTLE)
 // ============================================================================
 const SERVER_INSTANCE_ID = `quiz_srv_${Date.now()}_${crypto
   .randomBytes(4)
   .toString("hex")}`;
-const QUEUE_MAX_WAIT_MS = 10000;
-const QUEUE_HEARTBEAT_EXPIRY_MS = 4000;
-const TRANSITION_HOLD_MAX_MS = 7500;
-const ACTIVE_BATTLE_DISCONNECT_TIMEOUT_MS = 8000;
-const ACTIVE_BATTLE_HEARTBEAT_LEASE_MS = 25000;
-const PROTECTED_DIALOG_GRACE_MS = 25000; // Bluetooth permission dialog grace
+const QUEUE_MAX_WAIT_MS = 10000; // Strict 10.0s max matchmaking search
+const QUEUE_HEARTBEAT_EXPIRY_MS = 4500; // Evict dead waiting sockets after 4.5s
+const TRANSITION_HOLD_MAX_MS = 12000; // Safe margin for 2s hold + navigation
+const ACTIVE_BATTLE_DISCONNECT_TIMEOUT_MS = 10000; // Network loss / force-close grace
+const ACTIVE_BATTLE_HEARTBEAT_LEASE_MS = 35000; // Lease expiry if all packets stop
+const PROTECTED_DIALOG_GRACE_MS = 28000; // Camera / BT permission / Gallery grace
 
 const ALLOWED_STAKES = [10, 50, 100, 500, 1000, 2000, 5000, 10000];
 
+// ============================================================================
+// 📝 STRUCTURED LOGGER
+// ============================================================================
 function logEvent(category, message, details = null) {
   const ts = new Date().toISOString();
   if (details !== null && details !== undefined) {
@@ -53,19 +56,19 @@ function logEvent(category, message, details = null) {
 }
 
 // ============================================================================
-// 🗂️ IN-MEMORY STORES
+// 🗂️ TEMPORARY IN-MEMORY STORES ONLY (ZERO DATABASE LATENCY)
 // ============================================================================
-const waitingQueue = new Map();
-const activeRooms = new Map();
-const userToSocket = new Map();
-const socketToUser = new Map();
-const userToRoom = new Map();
-const userSessionGen = new Map();
-const cancelledAttempts = new Set();
-const userProtectedUntil = new Map();
-const matchingLocks = new Set();
-const queueTimers = new Map();
-const disconnectTimers = new Map();
+const waitingQueue = new Map(); // emailKey -> queueEntry (FIFO)
+const activeRooms = new Map(); // roomId -> battleRoom
+const userToSocket = new Map(); // emailKey -> socket.id
+const socketToUser = new Map(); // socket.id -> emailKey
+const userToRoom = new Map(); // emailKey -> roomId
+const userSessionGen = new Map(); // emailKey -> monotonic generation counter
+const cancelledAttempts = new Set(); // attemptId
+const userProtectedUntil = new Map(); // emailKey -> timestamp
+const matchingLocks = new Set(); // emailKey (atomic 1-to-1 lock)
+const queueTimers = new Map(); // emailKey -> Timeout
+const disconnectTimers = new Map(); // emailKey -> Timeout
 
 const ID_CHARS =
   "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -105,6 +108,7 @@ function clearDisconnectTimer(emailKey) {
   }
 }
 
+// Idempotent Queue Removal
 function removeFromWaitingQueue(
   emailKey,
   reason = "removed",
@@ -128,6 +132,7 @@ function removeFromWaitingQueue(
   matchingLocks.delete(emailKey);
 }
 
+// Zombie-Safe Socket Binder
 function bindUserSocket(email, socket) {
   if (!email || !socket) return null;
   const emailKey = String(email).trim().toLowerCase();
@@ -171,16 +176,17 @@ function bindUserSocket(email, socket) {
 }
 
 // ============================================================================
-// 🛡️ PARTICIPANT VALIDATOR
+// 🛡️ PARTICIPANT VALIDATOR (STALE-ROOM PROTECTED)
 // ============================================================================
 function validateBattleParticipant(roomId, socket, explicitEmail = null) {
   if (!roomId || !activeRooms.has(roomId)) return null;
   const room = activeRooms.get(roomId);
   if (!room || room.status !== "active") return null;
 
-  const senderKey = explicitEmail
+  let senderKey = explicitEmail
     ? String(explicitEmail).trim().toLowerCase()
     : socketToUser.get(socket.id);
+
   if (!senderKey) return null;
 
   const p1Key = String(room.player1 || "").toLowerCase();
@@ -188,6 +194,13 @@ function validateBattleParticipant(roomId, socket, explicitEmail = null) {
 
   if (senderKey !== p1Key && senderKey !== p2Key) return null;
   if (userToRoom.get(senderKey) !== roomId) return null;
+
+  // Ensure socket mapping stays fresh if sender re-bound cleanly
+  if (userToSocket.get(senderKey) !== socket.id) {
+    userToSocket.set(senderKey, socket.id);
+    socketToUser.set(socket.id, senderKey);
+    socket.join(roomId);
+  }
 
   const opponentKey = senderKey === p1Key ? p2Key : p1Key;
   if (userToRoom.get(opponentKey) !== roomId) return null;
@@ -211,7 +224,7 @@ function validateBattleParticipant(roomId, socket, explicitEmail = null) {
 }
 
 // ============================================================================
-// 🧹 ROOM TEARDOWN & FORFEIT NOTIFICATION
+// 🧹 IDEMPOTENT ROOM TEARDOWN & FORFEIT NOTIFICATION
 // ============================================================================
 function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
   if (!roomId || !activeRooms.has(roomId)) return;
@@ -225,6 +238,8 @@ function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
   room.answer = null;
   room.player1Candidates = [];
   room.player2Candidates = [];
+  room.iceRestartOffer = null;
+  room.iceRestartAnswer = null;
   activeRooms.delete(roomId);
 
   const p1Key = String(room.player1 || "").toLowerCase();
@@ -243,13 +258,21 @@ function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
   if (p2SockId) io.sockets.sockets.get(p2SockId)?.leave(roomId);
 
   const opponentKey = leaverKey === p1Key ? p2Key : p1Key;
+  const opponentEmail = leaverKey === p1Key ? room.player2 : room.player1;
   const opponentSocketId = userToSocket.get(opponentKey);
 
-  logEvent("ROOM_DESTROYED", `Battle room ${roomId} wiped`, {
+  const durationSec = Math.round(
+    (Date.now() - (room.createdAtMs || Date.now())) / 1000
+  );
+
+  logEvent("ROOM_DESTROYED", `Battle room ${roomId} terminated & wiped`, {
     roomId,
+    player1: room.player1,
+    player2: room.player2,
     endedBy: leaverEmail || "system",
     reason,
     activeStakeAtEnd,
+    durationSec: `${durationSec}s`,
     remainingActiveRooms: activeRooms.size,
   });
 
@@ -296,10 +319,16 @@ function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
     by: leaverEmail,
     timestamp: Date.now(),
   });
+
+  logEvent("OPPONENT_NOTIFIED", `Notified ${opponentEmail} of battle end`, {
+    roomId,
+    reason: cleanReason,
+    wonByForfeit,
+  });
 }
 
 // ============================================================================
-// ⚡ SOCKET.IO CONNECTION ENGINE
+// ⚡ SOCKET.IO CONNECTION & REAL-TIME ENGINE
 // ============================================================================
 io.on("connection", (socket) => {
   logEvent("SOCKET_CONNECTED", `New socket connected: ${socket.id}`);
@@ -311,6 +340,7 @@ io.on("connection", (socket) => {
     timestamp: Date.now(),
   });
 
+  // Auto-refresh heartbeats on every incoming packet
   socket.conn.on("packet", () => {
     const emailKey = socketToUser.get(socket.id);
     if (!emailKey) return;
@@ -353,11 +383,11 @@ io.on("connection", (socket) => {
     });
   });
 
-  // 2. PROTECTED DIALOG GRACE (BLUETOOTH PERMISSION POPUP)
+  // 2. PROTECTED DIALOG GRACE (CAMERA / MIC / BT PERMISSIONS & GALLERY PICKER)
   socket.on("ad_status", (payload) => {
     const email = payload?.email || socketToUser.get(socket.id);
     if (!email) return;
-    const key = String(email).toLowerCase();
+    const key = String(email).trim().toLowerCase();
     if (payload?.isActive) {
       userProtectedUntil.set(key, Date.now() + PROTECTED_DIALOG_GRACE_MS);
     } else {
@@ -365,7 +395,7 @@ io.on("connection", (socket) => {
     }
   });
 
-  // 3. JOIN QUIZ MATCHMAKING QUEUE (O(1) INSTANT FIFO PAIRING)
+  // 3. JOIN QUIZ MATCHMAKING QUEUE (INSTANT O(1) FIFO PAIRING + 10s STRICT TIMEOUT)
   socket.on("queue_join", (payload) => {
     if (!payload?.email) return;
     const myEmail = String(payload.email).trim();
@@ -375,6 +405,7 @@ io.on("connection", (socket) => {
 
     if (cancelledAttempts.has(incomingAttemptId)) return;
 
+    // Protect freshly matched room against duplicate socket emits within 4s
     const existingRoomId = userToRoom.get(myKey);
     if (existingRoomId && activeRooms.has(existingRoomId)) {
       const existingRoom = activeRooms.get(existingRoomId);
@@ -419,7 +450,7 @@ io.on("connection", (socket) => {
       email: myEmail,
       uid: payload.uid || null,
       name: payload.name || "Player",
-      avatar: payload.avatar || null,
+      avatar: payload.avatar || null, // URL or Base64
       country: String(payload.country || "Unknown").trim(),
       coins: Number(payload.coins) || 0,
       category: payload.category || "general",
@@ -427,6 +458,14 @@ io.on("connection", (socket) => {
       lastPing: now,
     };
 
+    logEvent("QUEUE_JOIN", `⚔️ Searching opponent: ${myEmail}`, {
+      attemptId: myEntry.attemptId,
+      name: myEntry.name,
+      country: myEntry.country,
+      waitingInQueue: waitingQueue.size,
+    });
+
+    // ⚡ INSTANT FIFO MATCH: Pop first valid opponent synchronously
     let matchedOpponent = null;
     for (const [candKey, candidate] of waitingQueue.entries()) {
       if (candKey === myKey) continue;
@@ -457,6 +496,7 @@ io.on("connection", (socket) => {
       break;
     }
 
+    // 🎉 1v1 QUIZ BATTLE MATCH ESTABLISHED
     if (matchedOpponent) {
       const oppKey = matchedOpponent.email.toLowerCase();
       removeFromWaitingQueue(myKey, "matched_1_to_1", false);
@@ -480,6 +520,7 @@ io.on("connection", (socket) => {
 
       const roomId = generateRoomId(20);
       const matchSeed = crypto.randomInt(100000, 999999);
+      const waitTimeMs = now - matchedOpponent.joinedAt;
 
       const player1Profile = {
         email: matchedOpponent.email,
@@ -510,7 +551,7 @@ io.on("connection", (socket) => {
         // Stake & Quiz State
         quizState: "lobby", // 'lobby' | 'playing' | 'finished'
         stakeAmount: 0,
-        pendingStakeProposal: null, // { amount, proposerEmail, proposerName, proposerRole }
+        pendingStakeProposal: null,
         player1Score: 0,
         player2Score: 0,
         player1Correct: 0,
@@ -552,7 +593,13 @@ io.on("connection", (socket) => {
       logEvent(
         "MATCH_ESTABLISHED",
         `🎉 QUIZ MATCH: ${matchedOpponent.email} vs ${myEntry.email}`,
-        { roomId, matchSeed }
+        {
+          roomId,
+          matchSeed,
+          waitTimeMs: `${waitTimeMs}ms`,
+          activeRoomsTotal: activeRooms.size,
+          remainingQueueSize: waitingQueue.size,
+        }
       );
 
       io.to(matchedOpponent.socketId).emit("match_established_sync", {
@@ -580,8 +627,14 @@ io.on("connection", (socket) => {
       return;
     }
 
+    // No opponent waiting yet -> Insert into queue with 10s timeout
     waitingQueue.set(myKey, myEntry);
     matchingLocks.delete(myKey);
+
+    logEvent("QUEUE_WAITING", `⏳ ${myEmail} waiting in queue (10s max)`, {
+      attemptId: myEntry.attemptId,
+      waitingCount: waitingQueue.size,
+    });
 
     clearQueueTimer(myKey);
     const expiryTimer = setTimeout(() => {
@@ -596,6 +649,12 @@ io.on("connection", (socket) => {
       }
 
       removeFromWaitingQueue(myKey, "10s_server_timeout", true);
+      logEvent(
+        "QUEUE_TIMEOUT_10S",
+        `⏰ 10s elapsed — auto-removed ${myEmail} from waitingQueue`,
+        { attemptId: incomingAttemptId }
+      );
+
       const curSockId = userToSocket.get(myKey) || socket.id;
       io.to(curSockId).emit("queue_expired_10s", {
         email: myEmail,
@@ -607,7 +666,7 @@ io.on("connection", (socket) => {
     queueTimers.set(myKey, expiryTimer);
   });
 
-  // 4. QUEUE PING & LEAVE
+  // 4. QUEUE & HOLD HEARTBEAT PING
   socket.on("queue_ping", (payload) => {
     if (!payload?.email) return;
     const emailKey = bindUserSocket(payload.email, socket);
@@ -627,10 +686,12 @@ io.on("connection", (socket) => {
 
     socket.emit("queue_pong", {
       attemptId: payload.attemptId || null,
+      waitingCount: waitingQueue.size,
       timestamp: now,
     });
   });
 
+  // 5. IMMEDIATE QUEUE LEAVE / ABORT
   socket.on("queue_leave", (payload) => {
     const email = payload?.email || socketToUser.get(socket.id);
     if (!email) return;
@@ -643,6 +704,10 @@ io.on("connection", (socket) => {
     if (payload?.explicitAbort === true) {
       const roomId = payload.roomId || userToRoom.get(key);
       if (roomId) {
+        logEvent(
+          "ABORT_DURING_HOLD",
+          `🛑 ${email} explicitly aborted room ${roomId} (${payload.reason})`
+        );
         destroyRoomAndNotifyPartner(
           roomId,
           email,
@@ -652,7 +717,7 @@ io.on("connection", (socket) => {
     }
   });
 
-  // 5. ENTERED & JOIN ACTIVE BATTLE ROOM
+  // 6. ENTERED & JOIN ACTIVE BATTLE ROOM (WITH FULL WEBRTC SIGNALING REPLAY)
   socket.on("entered_battle", (payload) => {
     const { roomId, email, role } = payload || {};
     const key = email ? bindUserSocket(email, socket) : null;
@@ -682,6 +747,11 @@ io.on("connection", (socket) => {
     room.lastHeartbeat = now;
     socket.join(roomId);
     io.to(roomId).emit("battle_snapshot", room);
+
+    logEvent("ENTERED_BATTLE", `🚀 ${email} (${role}) entered LiveQuizPlayScreen`, {
+      roomId,
+      bothEntered: room.enteredBattle,
+    });
   });
 
   socket.on("join_battle_room", (payload, callback) => {
@@ -695,7 +765,7 @@ io.on("connection", (socket) => {
       return;
     }
 
-    const emailKey = email ? bindUserSocket(email, socket) : null;
+    const emailKey = email ? bindUserSocket(email, socket) : socketToUser.get(socket.id);
     const p1Key = String(room.player1 || "").toLowerCase();
     const p2Key = String(room.player2 || "").toLowerCase();
 
@@ -726,7 +796,7 @@ io.on("connection", (socket) => {
     if (typeof callback === "function") callback({ exists: true, room });
     socket.emit("battle_snapshot", room);
 
-    // Replay buffered WebRTC audio/video signaling immediately
+    // Replay buffered WebRTC offer, answer, and ICE candidates immediately
     if (emailKey === p2Key && room.offer) {
       socket.emit("webrtc_offer", { roomId, offer: room.offer });
     }
@@ -754,7 +824,122 @@ io.on("connection", (socket) => {
   });
 
   // ==========================================================================
-  // 💰 COIN STAKE NEGOTIATION (10, 50, 100, 500, 1000, 2000, 5000, 10000)
+  // 🎥 WEBRTC AUDIO & ASYMMETRIC VIDEO SIGNALING + DATACHANNEL RELAY FALLBACK
+  // ==========================================================================
+  socket.on("webrtc_offer", (payload) => {
+    const { roomId, offer, renegotiate = false, email } = payload || {};
+    if (!roomId || !offer) return;
+    const valid = validateBattleParticipant(roomId, socket, email);
+    if (!valid) return;
+
+    if (!renegotiate) valid.room.offer = offer;
+    if (valid.opponentSocketId) {
+      io.to(valid.opponentSocketId).emit("webrtc_offer", {
+        roomId,
+        offer,
+        renegotiate,
+        senderRole: valid.senderRole,
+      });
+    }
+    logEvent(
+      "WEBRTC_OFFER",
+      `📡 ${renegotiate ? "Renegotiation " : ""}Offer forwarded in ${roomId}`
+    );
+  });
+
+  socket.on("webrtc_answer", (payload) => {
+    const { roomId, answer, renegotiate = false, email } = payload || {};
+    if (!roomId || !answer) return;
+    const valid = validateBattleParticipant(roomId, socket, email);
+    if (!valid) return;
+
+    if (!renegotiate) valid.room.answer = answer;
+    if (valid.opponentSocketId) {
+      io.to(valid.opponentSocketId).emit("webrtc_answer", {
+        roomId,
+        answer,
+        renegotiate,
+        senderRole: valid.senderRole,
+      });
+    }
+    logEvent(
+      "WEBRTC_ANSWER",
+      `✅ ${renegotiate ? "Renegotiation " : ""}Answer forwarded in ${roomId}`
+    );
+  });
+
+  socket.on("webrtc_ice_candidate", (payload) => {
+    const { roomId, candidate, email } = payload || {};
+    if (!roomId || !candidate) return;
+    const valid = validateBattleParticipant(roomId, socket, email);
+    if (!valid) return;
+
+    if (valid.isPlayer1) valid.room.player1Candidates.push(candidate);
+    else valid.room.player2Candidates.push(candidate);
+
+    if (valid.opponentSocketId) {
+      io.to(valid.opponentSocketId).emit("webrtc_ice_candidate", {
+        roomId,
+        role: valid.senderRole,
+        candidate,
+      });
+    }
+  });
+
+  socket.on("webrtc_ice_restart", (payload) => {
+    const {
+      roomId,
+      iceRestartRequest,
+      iceRestartOffer,
+      iceRestartAnswer,
+      email,
+    } = payload || {};
+    if (!roomId) return;
+    const valid = validateBattleParticipant(roomId, socket, email);
+    if (!valid) return;
+
+    if (iceRestartRequest !== undefined)
+      valid.room.iceRestartRequest = iceRestartRequest;
+    if (iceRestartOffer !== undefined)
+      valid.room.iceRestartOffer = iceRestartOffer;
+    if (iceRestartAnswer !== undefined)
+      valid.room.iceRestartAnswer = iceRestartAnswer;
+
+    if (valid.opponentSocketId) {
+      io.to(valid.opponentSocketId).emit("webrtc_ice_restart", payload);
+    }
+  });
+
+  // Seamless fallback relay if WebRTC DataChannel is still handshaking or behind strict NAT
+  socket.on("dc_relay", (payload) => {
+    const { roomId, payload: dcPayload, email } = payload || {};
+    if (!roomId || !dcPayload) return;
+    const valid = validateBattleParticipant(roomId, socket, email);
+    if (!valid) return;
+
+    // Keep server-side stake & quiz state synced for accurate forfeit tracking
+    if (dcPayload.type === "quiz_start") {
+      valid.room.quizState = "playing";
+      valid.room.stakeAmount = Number(dcPayload.stakeAmount) || 0;
+    } else if (dcPayload.type === "quiz_finished") {
+      if (valid.isPlayer1) valid.room.player1Finished = true;
+      else valid.room.player2Finished = true;
+      if (valid.room.player1Finished && valid.room.player2Finished) {
+        valid.room.quizState = "finished";
+        valid.room.stakeAmount = 0;
+      }
+    }
+
+    if (valid.opponentSocketId) {
+      io.to(valid.opponentSocketId).emit("dc_relay", {
+        roomId,
+        payload: dcPayload,
+      });
+    }
+  });
+
+  // ==========================================================================
+  // 💰 DIRECT SOCKET STAKE, CHAT & QUIZ EVENTS (BACKWARD COMPATIBLE)
   // ==========================================================================
   socket.on("stake_propose", (payload) => {
     const { roomId, amount, proposerName } = payload || {};
@@ -798,7 +983,6 @@ io.on("connection", (socket) => {
     const agreedAmount = Number(amount || room.pendingStakeProposal?.amount);
     if (!ALLOWED_STAKES.includes(agreedAmount)) return;
 
-    // Fresh seed for every new quiz round (supports Rematch!)
     const roundSeed = crypto.randomInt(100000, 999999);
     room.matchSeed = roundSeed;
     room.stakeAmount = agreedAmount;
@@ -844,9 +1028,6 @@ io.on("connection", (socket) => {
     }
   });
 
-  // ==========================================================================
-  // 💬 REAL-TIME CHAT & MEDIA STATE SYNC
-  // ==========================================================================
   socket.on("battle_chat", (payload) => {
     const { roomId, msgId, text, emoji, senderName } = payload || {};
     const valid = validateBattleParticipant(roomId, socket);
@@ -899,83 +1080,6 @@ io.on("connection", (socket) => {
     io.to(roomId).emit("battle_snapshot", valid.room);
   });
 
-  // ==========================================================================
-  // 🎥 WEBRTC AUDIO & ASYMMETRIC VIDEO SIGNALING
-  // ==========================================================================
-  socket.on("webrtc_offer", (payload) => {
-    const { roomId, offer, renegotiate = false } = payload || {};
-    if (!roomId || !offer) return;
-    const valid = validateBattleParticipant(roomId, socket);
-    if (!valid) return;
-
-    if (!renegotiate) valid.room.offer = offer;
-    if (valid.opponentSocketId) {
-      io.to(valid.opponentSocketId).emit("webrtc_offer", {
-        roomId,
-        offer,
-        renegotiate,
-        senderRole: valid.senderRole,
-      });
-    }
-  });
-
-  socket.on("webrtc_answer", (payload) => {
-    const { roomId, answer, renegotiate = false } = payload || {};
-    if (!roomId || !answer) return;
-    const valid = validateBattleParticipant(roomId, socket);
-    if (!valid) return;
-
-    if (!renegotiate) valid.room.answer = answer;
-    if (valid.opponentSocketId) {
-      io.to(valid.opponentSocketId).emit("webrtc_answer", {
-        roomId,
-        answer,
-        renegotiate,
-        senderRole: valid.senderRole,
-      });
-    }
-  });
-
-  socket.on("webrtc_ice_candidate", (payload) => {
-    const { roomId, candidate } = payload || {};
-    if (!roomId || !candidate) return;
-    const valid = validateBattleParticipant(roomId, socket);
-    if (!valid) return;
-
-    if (valid.isPlayer1) valid.room.player1Candidates.push(candidate);
-    else valid.room.player2Candidates.push(candidate);
-
-    if (valid.opponentSocketId) {
-      io.to(valid.opponentSocketId).emit("webrtc_ice_candidate", {
-        roomId,
-        role: valid.senderRole,
-        candidate,
-      });
-    }
-  });
-
-  socket.on("webrtc_ice_restart", (payload) => {
-    const { roomId, iceRestartRequest, iceRestartOffer, iceRestartAnswer } =
-      payload || {};
-    if (!roomId) return;
-    const valid = validateBattleParticipant(roomId, socket);
-    if (!valid) return;
-
-    if (iceRestartRequest !== undefined)
-      valid.room.iceRestartRequest = iceRestartRequest;
-    if (iceRestartOffer !== undefined)
-      valid.room.iceRestartOffer = iceRestartOffer;
-    if (iceRestartAnswer !== undefined)
-      valid.room.iceRestartAnswer = iceRestartAnswer;
-
-    if (valid.opponentSocketId) {
-      io.to(valid.opponentSocketId).emit("webrtc_ice_restart", payload);
-    }
-  });
-
-  // ==========================================================================
-  // 🧠 LIVE QUIZ GAMEPLAY SYNC
-  // ==========================================================================
   socket.on("submit_answer", (payload) => {
     const {
       roomId,
@@ -1015,7 +1119,6 @@ io.on("connection", (socket) => {
       io.to(opponentSocketId).emit("opponent_answered", {
         roomId,
         questionIndex,
-        isCorrect: Boolean(isCorrect),
         opponentScore: isPlayer1 ? room.player1Score : room.player2Score,
       });
     }
@@ -1067,12 +1170,12 @@ io.on("connection", (socket) => {
         timestamp: Date.now(),
       });
 
-      // Keep room alive so players can keep talking/chatting & pick a new stake for rematch!
       room.stakeAmount = 0;
       room.pendingStakeProposal = null;
     }
   });
 
+  // BATTLE HEARTBEAT
   socket.on("room_heartbeat", (payload) => {
     const { roomId, email } = payload || {};
     if (!roomId) return;
@@ -1108,6 +1211,10 @@ io.on("connection", (socket) => {
       const reason =
         (typeof payload === "object" && (payload?.reason || payload?.status)) ||
         defaultReason;
+      logEvent(
+        "EXPLICIT_EXIT",
+        `🚪 ${email || socket.id} terminated room ${roomId} (${reason})`
+      );
       destroyRoomAndNotifyPartner(roomId, email || emailKey, reason);
     }
   };
@@ -1116,7 +1223,7 @@ io.on("connection", (socket) => {
   socket.on("battle_leave", handleExplicitExit("left"));
   socket.on("battle_background", handleExplicitExit("background"));
 
-  // DISCONNECT HANDLER
+  // SOCKET DISCONNECT (0ms QUEUE EVICT + GRACE TIMER FOR ACTIVE BATTLE)
   socket.on("disconnect", (disconnectReason) => {
     const emailKey = socketToUser.get(socket.id);
     if (!emailKey) return;
@@ -1136,7 +1243,7 @@ io.on("connection", (socket) => {
       ? PROTECTED_DIALOG_GRACE_MS
       : room.enteredBattle
       ? ACTIVE_BATTLE_DISCONNECT_TIMEOUT_MS
-      : 350;
+      : 500;
 
     clearDisconnectTimer(emailKey);
     const timer = setTimeout(() => {
@@ -1147,6 +1254,10 @@ io.on("connection", (socket) => {
         : null;
 
       if (!currentSocket || !currentSocket.connected) {
+        logEvent(
+          "DISCONNECT_TERMINATED",
+          `💀 ${emailKey} did not reconnect within ${graceMs}ms (${disconnectReason}). Closing room ${activeRoomId}`
+        );
         destroyRoomAndNotifyPartner(activeRoomId, emailKey, "disconnected");
       }
     }, graceMs);
@@ -1156,7 +1267,7 @@ io.on("connection", (socket) => {
 });
 
 // ============================================================================
-// ⏱️ 1-SECOND SWEEPER
+// ⏱️ 1-SECOND QUEUE & HEARTBEAT LEASE SWEEPER
 // ============================================================================
 setInterval(() => {
   const now = Date.now();
@@ -1168,8 +1279,14 @@ setInterval(() => {
     const isTimeExpired = now - entry.joinedAt >= QUEUE_MAX_WAIT_MS;
 
     if (isSocketDead || isPingExpired || isTimeExpired) {
+      const reason = isSocketDead
+        ? "socket_dead"
+        : isPingExpired
+        ? "heartbeat_expired"
+        : "10s_timeout";
       const expiredAttemptId = entry.attemptId;
-      removeFromWaitingQueue(emailKey, "swept", true);
+      removeFromWaitingQueue(emailKey, reason, true);
+
       if (isTimeExpired && sock && sock.connected) {
         sock.emit("queue_expired_10s", {
           email: entry.email,
@@ -1182,6 +1299,10 @@ setInterval(() => {
 
   for (const [roomId, room] of activeRooms.entries()) {
     if (!room.enteredBattle && now - room.createdAtMs > TRANSITION_HOLD_MAX_MS) {
+      logEvent(
+        "HOLD_ABANDONED",
+        `Closing room ${roomId} (transition hold exceeded ${TRANSITION_HOLD_MAX_MS}ms)`
+      );
       destroyRoomAndNotifyPartner(roomId, room.player1, "left");
       continue;
     }
@@ -1196,8 +1317,16 @@ setInterval(() => {
       const p2SilentMs = now - (room.player2LastHeartbeat || room.createdAtMs);
 
       if (p1SilentMs > ACTIVE_BATTLE_HEARTBEAT_LEASE_MS) {
+        logEvent(
+          "HEARTBEAT_LEASE_EXPIRED",
+          `Player1 ${room.player1} heartbeat expired (${p1SilentMs}ms). Closing room ${roomId}`
+        );
         destroyRoomAndNotifyPartner(roomId, room.player1, "disconnected");
       } else if (p2SilentMs > ACTIVE_BATTLE_HEARTBEAT_LEASE_MS) {
+        logEvent(
+          "HEARTBEAT_LEASE_EXPIRED",
+          `Player2 ${room.player2} heartbeat expired (${p2SilentMs}ms). Closing room ${roomId}`
+        );
         destroyRoomAndNotifyPartner(roomId, room.player2, "disconnected");
       }
     }
