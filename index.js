@@ -26,17 +26,17 @@ const io = new Server(server, {
 const PORT = process.env.PORT || 5000;
 
 // ============================================================================
-// ⚙️ LIFECYCLE CONSTANTS (MATCHMAKING VS ACTIVE QUIZ BATTLE)
+// ⚙️ LIFECYCLE CONSTANTS (AD-SAFE & FALSE-FORFEIT PROOF)
 // ============================================================================
 const SERVER_INSTANCE_ID = `quiz_srv_${Date.now()}_${crypto
   .randomBytes(4)
   .toString("hex")}`;
 const QUEUE_MAX_WAIT_MS = 10000; // Strict 10.0s max matchmaking search
 const QUEUE_HEARTBEAT_EXPIRY_MS = 4500; // Evict dead waiting sockets after 4.5s
-const TRANSITION_HOLD_MAX_MS = 12000; // Safe margin for 2s hold + navigation
-const ACTIVE_BATTLE_DISCONNECT_TIMEOUT_MS = 10000; // Network loss / force-close grace
-const ACTIVE_BATTLE_HEARTBEAT_LEASE_MS = 35000; // Lease expiry if all packets stop
-const PROTECTED_DIALOG_GRACE_MS = 28000; // Camera / BT permission / Gallery grace
+const TRANSITION_HOLD_MAX_MS = 20000; // Safe margin for 2s hold + navigation
+const ACTIVE_BATTLE_DISCONNECT_TIMEOUT_MS = 15000; // Network loss / force-close grace
+const ACTIVE_BATTLE_HEARTBEAT_LEASE_MS = 60000; // Lease expiry if all packets stop
+const PROTECTED_DIALOG_GRACE_MS = 65000; // Covers 30-45s interstitial video ads, permissions & gallery
 
 const ALLOWED_STAKES = [10, 50, 100, 500, 1000, 2000, 5000, 10000];
 
@@ -105,6 +105,29 @@ function clearDisconnectTimer(emailKey) {
   if (timer) {
     clearTimeout(timer);
     disconnectTimers.delete(emailKey);
+  }
+}
+
+function refreshRoomHeartbeats(roomId) {
+  if (!roomId || !activeRooms.has(roomId)) return;
+  const room = activeRooms.get(roomId);
+  const now = Date.now();
+  room.lastHeartbeat = now;
+  room.player1LastHeartbeat = now;
+  room.player2LastHeartbeat = now;
+}
+
+function setUserProtectedState(emailKey, isActive, roomId = null) {
+  if (!emailKey) return;
+  const now = Date.now();
+  if (isActive) {
+    userProtectedUntil.set(emailKey, now + PROTECTED_DIALOG_GRACE_MS);
+  } else {
+    userProtectedUntil.set(emailKey, now + 5000);
+  }
+  const targetRoomId = roomId || userToRoom.get(emailKey);
+  if (targetRoomId) {
+    refreshRoomHeartbeats(targetRoomId);
   }
 }
 
@@ -183,7 +206,7 @@ function validateBattleParticipant(roomId, socket, explicitEmail = null) {
   const room = activeRooms.get(roomId);
   if (!room || room.status !== "active") return null;
 
-  let senderKey = explicitEmail
+  const senderKey = explicitEmail
     ? String(explicitEmail).trim().toLowerCase()
     : socketToUser.get(socket.id);
 
@@ -195,7 +218,6 @@ function validateBattleParticipant(roomId, socket, explicitEmail = null) {
   if (senderKey !== p1Key && senderKey !== p2Key) return null;
   if (userToRoom.get(senderKey) !== roomId) return null;
 
-  // Ensure socket mapping stays fresh if sender re-bound cleanly
   if (userToSocket.get(senderKey) !== socket.id) {
     userToSocket.set(senderKey, socket.id);
     socketToUser.set(socket.id, senderKey);
@@ -224,7 +246,7 @@ function validateBattleParticipant(roomId, socket, explicitEmail = null) {
 }
 
 // ============================================================================
-// 🧹 IDEMPOTENT ROOM TEARDOWN & FORFEIT NOTIFICATION
+// 🧹 IDEMPOTENT ROOM TEARDOWN & VERIFIED FORFEIT NOTIFICATION
 // ============================================================================
 function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
   if (!roomId || !activeRooms.has(roomId)) return;
@@ -244,10 +266,13 @@ function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
 
   const p1Key = String(room.player1 || "").toLowerCase();
   const p2Key = String(room.player2 || "").toLowerCase();
-  const leaverKey = String(leaverEmail || "").toLowerCase();
+  const leaverKey = String(leaverEmail || "system").trim().toLowerCase();
+  const cleanReason = String(reason || "ended").toLowerCase();
 
   clearDisconnectTimer(p1Key);
   clearDisconnectTimer(p2Key);
+  userProtectedUntil.delete(p1Key);
+  userProtectedUntil.delete(p2Key);
 
   if (userToRoom.get(p1Key) === roomId) userToRoom.delete(p1Key);
   if (userToRoom.get(p2Key) === roomId) userToRoom.delete(p2Key);
@@ -256,10 +281,6 @@ function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
   const p2SockId = userToSocket.get(p2Key);
   if (p1SockId) io.sockets.sockets.get(p1SockId)?.leave(roomId);
   if (p2SockId) io.sockets.sockets.get(p2SockId)?.leave(roomId);
-
-  const opponentKey = leaverKey === p1Key ? p2Key : p1Key;
-  const opponentEmail = leaverKey === p1Key ? room.player2 : room.player1;
-  const opponentSocketId = userToSocket.get(opponentKey);
 
   const durationSec = Math.round(
     (Date.now() - (room.createdAtMs || Date.now())) / 1000
@@ -270,20 +291,45 @@ function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
     player1: room.player1,
     player2: room.player2,
     endedBy: leaverEmail || "system",
-    reason,
+    reason: cleanReason,
     activeStakeAtEnd,
     durationSec: `${durationSec}s`,
     remainingActiveRooms: activeRooms.size,
   });
 
+  // System/neutral teardown (e.g. hold abandoned or completed) -> never blame a player or award forfeit
+  const isSystemEnd =
+    leaverKey === "system" ||
+    cleanReason === "completed" ||
+    cleanReason === "room_expired" ||
+    cleanReason === "server_restarted";
+
+  if (isSystemEnd) {
+    if (cleanReason !== "completed") {
+      const neutralPayload = {
+        roomId,
+        status: cleanReason,
+        endedBy: "system",
+        endedReason: cleanReason,
+        wonByForfeit: false,
+        stakeAmount: 0,
+        timestamp: Date.now(),
+      };
+      if (p1SockId) io.to(p1SockId).emit("room_ended", neutralPayload);
+      if (p2SockId) io.to(p2SockId).emit("room_ended", neutralPayload);
+    }
+    return;
+  }
+
+  const opponentKey = leaverKey === p1Key ? p2Key : p1Key;
+  const opponentEmail = leaverKey === p1Key ? room.player2 : room.player1;
+  const opponentSocketId = userToSocket.get(opponentKey);
+
   if (!opponentSocketId) return;
 
-  const cleanReason = String(reason || "ended").toLowerCase();
   const isLost =
     cleanReason === "disconnected" || cleanReason.includes("internet");
-  const wonByForfeit = Boolean(
-    room.enteredBattle && activeStakeAtEnd > 0 && cleanReason !== "completed"
-  );
+  const wonByForfeit = Boolean(room.enteredBattle && activeStakeAtEnd > 0);
 
   io.to(opponentSocketId).emit("partner_disconnected_requeue", {
     roomId,
@@ -299,7 +345,7 @@ function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
     endedBy: leaverEmail,
     endedReason: cleanReason,
     wonByForfeit,
-    stakeAmount: activeStakeAtEnd,
+    stakeAmount: wonByForfeit ? activeStakeAtEnd : 0,
     finalScores: {
       player1: room.player1Score,
       player2: room.player2Score,
@@ -311,7 +357,7 @@ function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
     roomId,
     action: cleanReason,
     wonByForfeit,
-    stakeAmount: activeStakeAtEnd,
+    stakeAmount: wonByForfeit ? activeStakeAtEnd : 0,
     title: isLost ? "Opponent Disconnected ⚠️" : "Opponent Left Battle",
     message: wonByForfeit
       ? `Opponent left during an active ${activeStakeAtEnd} coin battle. You win +${activeStakeAtEnd} coins by forfeit!`
@@ -322,6 +368,7 @@ function destroyRoomAndNotifyPartner(roomId, leaverEmail, reason = "ended") {
 
   logEvent("OPPONENT_NOTIFIED", `Notified ${opponentEmail} of battle end`, {
     roomId,
+    endedBy: leaverEmail,
     reason: cleanReason,
     wonByForfeit,
   });
@@ -371,7 +418,9 @@ io.on("connection", (socket) => {
       socket.emit("room_ended", {
         roomId: payload.roomId,
         status: "server_restarted",
-        endedReason: "disconnected",
+        endedBy: "system",
+        endedReason: "server_restarted",
+        wonByForfeit: false,
         timestamp: Date.now(),
       });
     }
@@ -383,19 +432,15 @@ io.on("connection", (socket) => {
     });
   });
 
-  // 2. PROTECTED DIALOG GRACE (CAMERA / MIC / BT PERMISSIONS & GALLERY PICKER)
+  // 2. PROTECTED DIALOG & AD GRACE (INTERSTITIAL ADS, PERMISSIONS, GALLERY)
   socket.on("ad_status", (payload) => {
     const email = payload?.email || socketToUser.get(socket.id);
     if (!email) return;
     const key = String(email).trim().toLowerCase();
-    if (payload?.isActive) {
-      userProtectedUntil.set(key, Date.now() + PROTECTED_DIALOG_GRACE_MS);
-    } else {
-      userProtectedUntil.delete(key);
-    }
+    setUserProtectedState(key, Boolean(payload?.isActive), payload?.roomId);
   });
 
-  // 3. JOIN QUIZ MATCHMAKING QUEUE (INSTANT O(1) FIFO PAIRING + 10s STRICT TIMEOUT)
+  // 3. JOIN QUIZ MATCHMAKING QUEUE (INSTANT O(1) FIFO PAIRING + 10s TIMEOUT)
   socket.on("queue_join", (payload) => {
     if (!payload?.email) return;
     const myEmail = String(payload.email).trim();
@@ -405,7 +450,6 @@ io.on("connection", (socket) => {
 
     if (cancelledAttempts.has(incomingAttemptId)) return;
 
-    // Protect freshly matched room against duplicate socket emits within 4s
     const existingRoomId = userToRoom.get(myKey);
     if (existingRoomId && activeRooms.has(existingRoomId)) {
       const existingRoom = activeRooms.get(existingRoomId);
@@ -450,7 +494,7 @@ io.on("connection", (socket) => {
       email: myEmail,
       uid: payload.uid || null,
       name: payload.name || "Player",
-      avatar: payload.avatar || null, // URL or Base64
+      avatar: payload.avatar || null,
       country: String(payload.country || "Unknown").trim(),
       coins: Number(payload.coins) || 0,
       category: payload.category || "general",
@@ -465,7 +509,6 @@ io.on("connection", (socket) => {
       waitingInQueue: waitingQueue.size,
     });
 
-    // ⚡ INSTANT FIFO MATCH: Pop first valid opponent synchronously
     let matchedOpponent = null;
     for (const [candKey, candidate] of waitingQueue.entries()) {
       if (candKey === myKey) continue;
@@ -496,7 +539,6 @@ io.on("connection", (socket) => {
       break;
     }
 
-    // 🎉 1v1 QUIZ BATTLE MATCH ESTABLISHED
     if (matchedOpponent) {
       const oppKey = matchedOpponent.email.toLowerCase();
       removeFromWaitingQueue(myKey, "matched_1_to_1", false);
@@ -548,8 +590,7 @@ io.on("connection", (socket) => {
         player2: myEntry.email,
         player1Profile,
         player2Profile,
-        // Stake & Quiz State
-        quizState: "lobby", // 'lobby' | 'playing' | 'finished'
+        quizState: "lobby",
         stakeAmount: 0,
         pendingStakeProposal: null,
         player1Score: 0,
@@ -560,7 +601,6 @@ io.on("connection", (socket) => {
         player2Finished: false,
         currentQuestionIndex: 0,
         answers: {},
-        // Media & WebRTC Signaling State
         player1Muted: false,
         player2Muted: false,
         player1VideoOn: false,
@@ -627,7 +667,6 @@ io.on("connection", (socket) => {
       return;
     }
 
-    // No opponent waiting yet -> Insert into queue with 10s timeout
     waitingQueue.set(myKey, myEntry);
     matchingLocks.delete(myKey);
 
@@ -724,7 +763,13 @@ io.on("connection", (socket) => {
     if (key) removeFromWaitingQueue(key, "entered_battle", false);
 
     if (!roomId || !activeRooms.has(roomId)) {
-      socket.emit("room_ended", { roomId, status: "left", endedReason: "left" });
+      socket.emit("room_ended", {
+        roomId,
+        status: "room_expired",
+        endedBy: "system",
+        endedReason: "room_expired",
+        wonByForfeit: false,
+      });
       return;
     }
 
@@ -761,11 +806,19 @@ io.on("connection", (socket) => {
     const room = activeRooms.get(roomId) || null;
     if (!room || room.status !== "active") {
       if (typeof callback === "function") callback({ exists: false, room: null });
-      socket.emit("room_ended", { roomId, status: "left" });
+      socket.emit("room_ended", {
+        roomId,
+        status: "room_expired",
+        endedBy: "system",
+        endedReason: "room_expired",
+        wonByForfeit: false,
+      });
       return;
     }
 
-    const emailKey = email ? bindUserSocket(email, socket) : socketToUser.get(socket.id);
+    const emailKey = email
+      ? bindUserSocket(email, socket)
+      : socketToUser.get(socket.id);
     const p1Key = String(room.player1 || "").toLowerCase();
     const p2Key = String(room.player2 || "").toLowerCase();
 
@@ -796,7 +849,7 @@ io.on("connection", (socket) => {
     if (typeof callback === "function") callback({ exists: true, room });
     socket.emit("battle_snapshot", room);
 
-    // Replay buffered WebRTC offer, answer, and ICE candidates immediately
+    // Replay buffered WebRTC offer, answer & ICE candidates immediately
     if (emailKey === p2Key && room.offer) {
       socket.emit("webrtc_offer", { roomId, offer: room.offer });
     }
@@ -910,17 +963,23 @@ io.on("connection", (socket) => {
     }
   });
 
-  // Seamless fallback relay if WebRTC DataChannel is still handshaking or behind strict NAT
+  // Seamless fallback relay if WebRTC DataChannel is handshaking or firewalled
   socket.on("dc_relay", (payload) => {
     const { roomId, payload: dcPayload, email } = payload || {};
     if (!roomId || !dcPayload) return;
     const valid = validateBattleParticipant(roomId, socket, email);
     if (!valid) return;
 
-    // Keep server-side stake & quiz state synced for accurate forfeit tracking
-    if (dcPayload.type === "quiz_start") {
+    // Sync ad/permission protection states directly on server as well
+    if (dcPayload.type === "peer_ad_state") {
+      setUserProtectedState(valid.senderKey, Boolean(dcPayload.isOpen), roomId);
+    } else if (dcPayload.type === "protected_action") {
+      setUserProtectedState(valid.senderKey, Boolean(dcPayload.value), roomId);
+    } else if (dcPayload.type === "quiz_start") {
       valid.room.quizState = "playing";
       valid.room.stakeAmount = Number(dcPayload.stakeAmount) || 0;
+      valid.room.player1Finished = false;
+      valid.room.player2Finished = false;
     } else if (dcPayload.type === "quiz_finished") {
       if (valid.isPlayer1) valid.room.player1Finished = true;
       else valid.room.player2Finished = true;
@@ -1125,7 +1184,10 @@ io.on("connection", (socket) => {
 
     io.to(roomId).emit("battle_snapshot", room);
 
-    if (room.answers[questionIndex].player1 && room.answers[questionIndex].player2) {
+    if (
+      room.answers[questionIndex].player1 &&
+      room.answers[questionIndex].player2
+    ) {
       room.currentQuestionIndex = Number(questionIndex) + 1;
       io.to(roomId).emit("round_complete", {
         roomId,
@@ -1175,15 +1237,18 @@ io.on("connection", (socket) => {
     }
   });
 
-  // BATTLE HEARTBEAT
+  // BATTLE HEARTBEAT (NEVER SENDS FALSE OPPONENT FORFEIT IF ROOM IS MISSING)
   socket.on("room_heartbeat", (payload) => {
     const { roomId, email } = payload || {};
     if (!roomId) return;
     if (!activeRooms.has(roomId)) {
       socket.emit("room_ended", {
         roomId,
-        status: "disconnected",
-        endedReason: "disconnected",
+        status: "room_expired",
+        endedBy: "system",
+        endedReason: "room_expired",
+        wonByForfeit: false,
+        timestamp: Date.now(),
       });
       return;
     }
@@ -1223,7 +1288,7 @@ io.on("connection", (socket) => {
   socket.on("battle_leave", handleExplicitExit("left"));
   socket.on("battle_background", handleExplicitExit("background"));
 
-  // SOCKET DISCONNECT (0ms QUEUE EVICT + GRACE TIMER FOR ACTIVE BATTLE)
+  // SOCKET DISCONNECT (0ms QUEUE EVICT + AD-SAFE GRACE TIMER FOR ACTIVE BATTLE)
   socket.on("disconnect", (disconnectReason) => {
     const emailKey = socketToUser.get(socket.id);
     if (!emailKey) return;
@@ -1232,7 +1297,11 @@ io.on("connection", (socket) => {
     if (userToSocket.get(emailKey) !== socket.id) return;
     userToSocket.delete(emailKey);
 
-    removeFromWaitingQueue(emailKey, `socket_disconnect:${disconnectReason}`, true);
+    removeFromWaitingQueue(
+      emailKey,
+      `socket_disconnect:${disconnectReason}`,
+      true
+    );
 
     const activeRoomId = userToRoom.get(emailKey);
     if (!activeRoomId || !activeRooms.has(activeRoomId)) return;
@@ -1243,15 +1312,22 @@ io.on("connection", (socket) => {
       ? PROTECTED_DIALOG_GRACE_MS
       : room.enteredBattle
       ? ACTIVE_BATTLE_DISCONNECT_TIMEOUT_MS
-      : 500;
+      : 1000;
 
     clearDisconnectTimer(emailKey);
     const timer = setTimeout(() => {
       disconnectTimers.delete(emailKey);
+      if (!activeRooms.has(activeRoomId)) return;
+
       const currentSocketId = userToSocket.get(emailKey);
       const currentSocket = currentSocketId
         ? io.sockets.sockets.get(currentSocketId)
         : null;
+
+      // Re-check if user got re-protected (e.g. long video ad)
+      if ((userProtectedUntil.get(emailKey) || 0) > Date.now()) {
+        return;
+      }
 
       if (!currentSocket || !currentSocket.connected) {
         logEvent(
@@ -1267,7 +1343,7 @@ io.on("connection", (socket) => {
 });
 
 // ============================================================================
-// ⏱️ 1-SECOND QUEUE & HEARTBEAT LEASE SWEEPER
+// ⏱️ 1-SECOND QUEUE & AD-SAFE HEARTBEAT LEASE SWEEPER
 // ============================================================================
 setInterval(() => {
   const now = Date.now();
@@ -1298,12 +1374,13 @@ setInterval(() => {
   }
 
   for (const [roomId, room] of activeRooms.entries()) {
+    // Neutral expiry if players never finished entering the battle screen
     if (!room.enteredBattle && now - room.createdAtMs > TRANSITION_HOLD_MAX_MS) {
       logEvent(
         "HOLD_ABANDONED",
         `Closing room ${roomId} (transition hold exceeded ${TRANSITION_HOLD_MAX_MS}ms)`
       );
-      destroyRoomAndNotifyPartner(roomId, room.player1, "left");
+      destroyRoomAndNotifyPartner(roomId, "system", "room_expired");
       continue;
     }
 
@@ -1312,6 +1389,7 @@ setInterval(() => {
     const p1Prot = (userProtectedUntil.get(p1Key) || 0) > now;
     const p2Prot = (userProtectedUntil.get(p2Key) || 0) > now;
 
+    // Skip lease eviction completely while either player is in an ad / permission / gallery
     if (!p1Prot && !p2Prot) {
       const p1SilentMs = now - (room.player1LastHeartbeat || room.createdAtMs);
       const p2SilentMs = now - (room.player2LastHeartbeat || room.createdAtMs);
